@@ -64,8 +64,8 @@ class _Device:
         self.fieldcor_enabled = False
         return "offline"
 
-    def create_field_test_pattern(self, clear=False):
-        self.created = clear
+    def create_field_test_pattern(self, clear=False, marks_only=False):
+        self.created = (clear, marks_only)
 
 
 class TestFieldCorrectionPanel(unittest.TestCase):
@@ -94,6 +94,25 @@ class TestFieldCorrectionPanel(unittest.TestCase):
         self.assertIn("100 mm", self.panel.button_create.GetLabel())
         self.assertIn("Round 1", self.panel.round_label.GetLabel())
         self.assertIn("without correction", self.panel.round_label.GetLabel())
+
+    def _click_create(self, button, answer):
+        dlg = mock.Mock()
+        dlg.ShowModal.return_value = answer
+        with mock.patch.object(fieldcorpanel.wx, "MessageDialog", return_value=dlg):
+            evt = wx.CommandEvent(wx.wxEVT_BUTTON, button.GetId())
+            evt.SetEventObject(button)
+            button.GetEventHandler().ProcessEvent(evt)
+
+    def test_create_buttons(self):
+        self.assertIn("100 mm", self.panel.button_create_marks.GetLabel())
+        self.assertIn("paper", self.panel.button_create_marks.GetLabel())
+        self._click_create(self.panel.button_create_marks, wx.ID_NO)
+        self.assertEqual(self.device.created, (False, True))
+        self._click_create(self.panel.button_create, wx.ID_YES)
+        self.assertEqual(self.device.created, (True, False))
+        self.device.created = None
+        self._click_create(self.panel.button_create_marks, wx.ID_CANCEL)
+        self.assertIsNone(self.device.created)
 
     def test_apply_passes_entered_values_and_reports(self):
         self.panel.fields["top"].SetValue("111.69")

@@ -376,6 +376,35 @@ class TestDeviceFieldCorrection(unittest.TestCase):
         self.assertEqual(len(list(elements.ops())), 1)
         self.assertEqual(len(list(elements.elems())), 3)
 
+    def test_marks_only_pattern(self):
+        dev = self.device
+        elements = self.kernel.elements
+        nodes = dev.create_field_test_pattern(clear=True, marks_only=True)
+        self.assertEqual([n.type for n in nodes], ["elem path"])
+        self.assertEqual(len(list(elements.ops())), 1)
+        cx, cy = dev.view.iposition(0x8000, 0x8000)
+        s = float(Length("60mm"))
+        arm = float(Length(f"{fc.MARK_ARM_MM}mm"))
+        g = nodes[0].geometry
+        starts = [complex(p) for p in g.segments[: g.index, 0]]
+        ends = [complex(p) for p in g.segments[: g.index, 4]]
+        self.assertEqual(len(starts), 18)  # 9 crosses, 2 strokes each
+        centres = {
+            (round(((a + b) / 2).real), round(((a + b) / 2).imag))
+            for a, b in zip(starts, ends)
+        }
+        expected = {
+            (round(cx + fx * s), round(cy + fy * s))
+            for fx in (-0.5, 0, 0.5)
+            for fy in (-0.5, 0, 0.5)
+        }
+        self.assertEqual(centres, expected)
+        for a, b in zip(starts, ends):
+            self.assertAlmostEqual(abs(b - a), 2 * arm, delta=1)
+        # Only short strokes: nothing longer than a mark, so no cut-outs.
+        bb = nodes[0].bbox(with_stroke=False)
+        self.assertAlmostEqual(bb[2] - bb[0], s + 2 * arm, delta=1)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1394,13 +1394,21 @@ class BalorDevice(Service, Status):
         self.signal("fieldcor_enabled", False, self)
         return self.send_correction_now()
 
-    def create_field_test_pattern(self, clear=False):
+    def create_field_test_pattern(self, clear=False, marks_only=False):
         """
         Add the centred calibration pattern (a square with a cross through its
         centre, see field_test_side) in its own engrave operation.
+
+        With marks_only, only a small cross is burned at each of the nine
+        points the lengths are measured between (corners, the ends of the
+        middle lines, the centre), so the pattern can go on a sheet of paper
+        without cutting pieces out of it.
         """
+        from meerk40t.core.geomstr import Geomstr
         from meerk40t.core.node.op_engrave import EngraveOpNode
         from meerk40t.svgelements import Color
+
+        from .fieldcorrection import MARK_ARM_MM
 
         _ = self.kernel.translation
         elements = self.kernel.elements
@@ -1412,37 +1420,59 @@ class BalorDevice(Service, Status):
         s = float(Length(f"{side}mm"))
         stroke = Color("blue")
         common = {"stroke": stroke, "stroke_width": elements.default_strokewidth}
-        op = EngraveOpNode(label=_("Field correction test"), color=stroke)
+        op = EngraveOpNode(
+            label=_("Field correction marks")
+            if marks_only
+            else _("Field correction test"),
+            color=stroke,
+        )
         elements.op_branch.add_node(op)
-        nodes = [
-            elements.elem_branch.add(
-                type="elem rect",
-                x=cx - s / 2,
-                y=cy - s / 2,
-                width=s,
-                height=s,
-                label=_("Field test {side} mm").format(side=side),
-                **common,
-            ),
-            elements.elem_branch.add(
-                type="elem line",
-                x1=cx - s / 2,
-                y1=cy,
-                x2=cx + s / 2,
-                y2=cy,
-                label=_("Field test middle (horizontal)"),
-                **common,
-            ),
-            elements.elem_branch.add(
-                type="elem line",
-                x1=cx,
-                y1=cy - s / 2,
-                x2=cx,
-                y2=cy + s / 2,
-                label=_("Field test middle (vertical)"),
-                **common,
-            ),
-        ]
+        if marks_only:
+            arm = float(Length(f"{MARK_ARM_MM}mm"))
+            geometry = Geomstr()
+            for fy in (-0.5, 0.0, 0.5):
+                for fx in (-0.5, 0.0, 0.5):
+                    x, y = cx + fx * s, cy + fy * s
+                    geometry.line(complex(x - arm, y), complex(x + arm, y))
+                    geometry.line(complex(x, y - arm), complex(x, y + arm))
+            nodes = [
+                elements.elem_branch.add(
+                    type="elem path",
+                    geometry=geometry,
+                    label=_("Field test marks {side} mm").format(side=side),
+                    **common,
+                )
+            ]
+        else:
+            nodes = [
+                elements.elem_branch.add(
+                    type="elem rect",
+                    x=cx - s / 2,
+                    y=cy - s / 2,
+                    width=s,
+                    height=s,
+                    label=_("Field test {side} mm").format(side=side),
+                    **common,
+                ),
+                elements.elem_branch.add(
+                    type="elem line",
+                    x1=cx - s / 2,
+                    y1=cy,
+                    x2=cx + s / 2,
+                    y2=cy,
+                    label=_("Field test middle (horizontal)"),
+                    **common,
+                ),
+                elements.elem_branch.add(
+                    type="elem line",
+                    x1=cx,
+                    y1=cy - s / 2,
+                    x2=cx,
+                    y2=cy + s / 2,
+                    label=_("Field test middle (vertical)"),
+                    **common,
+                ),
+            ]
         for node in nodes:
             op.add_reference(node, 0)
         self.signal("rebuild_tree")

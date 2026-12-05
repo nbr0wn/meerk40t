@@ -170,6 +170,8 @@ FIELDS = (
 
 # A pattern measurement within this of nominal everywhere counts as calibrated.
 DONE_TOLERANCE_MM = 0.2
+# Half-length of each cross arm in the marks-only (paper) pattern.
+MARK_ARM_MM = 3
 
 
 def test_side(lens_mm):

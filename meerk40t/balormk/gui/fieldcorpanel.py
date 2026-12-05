@@ -118,9 +118,12 @@ class FieldCorrectionPanel(ScrolledPanel):
             self,
             wx.ID_ANY,
             _(
-                "1. Create the test pattern and burn it.\n"
+                "1. Create the test pattern and burn it. On paper, use the "
+                "marks-only pattern: a small cross at each corner, line end "
+                "and the centre, so nothing is cut out of the sheet.\n"
                 "2. Measure each lettered length: corner to corner, or end to "
-                "end for the middle lines.\n"
+                "end for the middle lines (cross centre to cross centre for "
+                "the marks).\n"
                 "3. Apply. Burn the pattern again and repeat until every length "
                 "is within {tol:g} mm."
             ).format(tol=DONE_TOLERANCE_MM),
@@ -129,6 +132,10 @@ class FieldCorrectionPanel(ScrolledPanel):
         steps.Add(intro, 0, wx.EXPAND)
         self.button_create = wxButton(self, wx.ID_ANY, _("Create test pattern"))
         steps.Add(self.button_create, 0, wx.EXPAND)
+        self.button_create_marks = wxButton(
+            self, wx.ID_ANY, _("Create marks only (paper)")
+        )
+        steps.Add(self.button_create_marks, 0, wx.EXPAND)
         steps.Add(PatternDiagram(self), 0, wx.ALIGN_CENTER_HORIZONTAL)
 
         field_size = wx.Size(self.FromDIP(80), -1)
@@ -208,6 +215,7 @@ class FieldCorrectionPanel(ScrolledPanel):
         self.SetupScrolling(scroll_x=False)
 
         self.Bind(wx.EVT_BUTTON, self.on_create, self.button_create)
+        self.Bind(wx.EVT_BUTTON, self.on_create_marks, self.button_create_marks)
         self.Bind(wx.EVT_BUTTON, self.on_calculate, self.button_calc)
         self.Bind(wx.EVT_BUTTON, self.on_clear, self.button_clear)
         self.Bind(wx.EVT_BUTTON, self.on_send, self.button_apply)
@@ -251,6 +259,9 @@ class FieldCorrectionPanel(ScrolledPanel):
         self.round_label.SetLabel(text)
         self.button_create.SetLabel(
             _("Create test pattern ({side} mm)").format(side=self.side)
+        )
+        self.button_create_marks.SetLabel(
+            _("Create marks only, for paper ({side} mm)").format(side=self.side)
         )
         self.Layout()
 
@@ -326,6 +337,12 @@ class FieldCorrectionPanel(ScrolledPanel):
         return [sq]
 
     def on_create(self, event):
+        self.create_pattern(marks_only=False)
+
+    def on_create_marks(self, event):
+        self.create_pattern(marks_only=True)
+
+    def create_pattern(self, marks_only):
         dlg = wx.MessageDialog(
             self,
             _("Remove all existing elements and operations first?")
@@ -338,7 +355,9 @@ class FieldCorrectionPanel(ScrolledPanel):
         dlg.Destroy()
         if answer == wx.ID_CANCEL:
             return
-        self.context.create_field_test_pattern(clear=answer == wx.ID_YES)
+        self.context.create_field_test_pattern(
+            clear=answer == wx.ID_YES, marks_only=marks_only
+        )
         self.set_message(
             _("Test pattern created. Burn it, then enter the measurements.")
         )
