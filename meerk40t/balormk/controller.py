@@ -205,6 +205,12 @@ single_command_lookup = {
 }
 
 BUSY = 0x04
+# libusb errors meaning the device is no longer there (unplugged, powered
+# off): LIBUSB_ERROR_IO, LIBUSB_ERROR_NO_DEVICE.
+DEVICE_GONE_ERRORS = (-1, -4)
+# After StopExecute + ResetList the board normally reports READY within a few
+# ms; past this abort() does not push a list packet at it.
+ABORT_READY_TIMEOUT = 1.0
 READY = 0x20
 AXIS = 0x40
 
@@ -215,6 +221,13 @@ def _bytes_to_words(r):
     b2 = r[5] << 8 | r[4]
     b3 = r[7] << 8 | r[6]
     return b0, b1, b2, b3
+
+
+# Connect loop: attempts before automatic connects are disabled, and the
+# backoff between attempts (doubling from BASE up to MAX seconds).
+CONNECT_ATTEMPTS = 10
+CONNECT_RETRY_BASE = 0.3
+CONNECT_RETRY_MAX = 5.0
 
 
 class GalvoController:
@@ -256,6 +269,24 @@ class GalvoController:
         self._abort_open = False
         self._disable_connect = False
         self._opening_thread = None
+        # One connect loop at a time: a second thread (GUI port poll, pedal
+        # poll, spooler) must not run its own open/reset loop in parallel.
+        self._connect_lock = threading.Lock()
+        # Successful board initialisations so far; a job that holds list state
+        # across a reconnect (the live trace) compares it to know it must
+        # start over.
+        self.connect_count = 0
+        # connect_count when the current program (burn) started; lists of that
+        # program are never sent to a board that was re-initialised since.
+        self._program_count = None
+        self.program_interrupted = False
+        # Set by abort() and by a lost connection: a thread blocked in
+        # wait_ready() gives up and its pending list is dropped. Cleared when
+        # abort() holds the list lock, and on the next board initialisation.
+        self._abort_event = threading.Event()
+        # True from a completed connect until the connection drops or is
+        # closed on purpose; a drop while set stops every running job.
+        self._was_connected = False
 
         self._light_bit = 8
         self._foot_bit = 15
@@ -322,6 +353,11 @@ class GalvoController:
         if self.mode == DRIVER_STATE_PROGRAM:
             return "busy", "program"
 
+    @property
+    def auto_connect_disabled(self):
+        """True after too many failed connects, until an explicit connect."""
+        return self._disable_connect
+
     def set_disable_connect(self, status):
         usbtrace.event("CTRL", "set_disable_connect", stack=False)
         self._disable_connect = status
@@ -358,6 +394,7 @@ class GalvoController:
             self.connection.close(self._machine_index)
         except (ConnectionError, ConnectionRefusedError, AttributeError):
             pass
+        self._was_connected = False
         self.connection = None
         self.serial_number_found = None
         # Reset error to allow another attempt
@@ -380,6 +417,26 @@ class GalvoController:
             # The connection dropped mid-initialisation. Fail this send; the
             # outer connect loop counts the attempt and retries.
             raise ConnectionRefusedError("Connection dropped during initialisation.")
+        if self.connection is not None and self.connection.is_open(
+            self._machine_index
+        ):
+            return
+        if not self._connect_lock.acquire(blocking=False):
+            raise ConnectionRefusedError("Another thread is connecting.")
+        try:
+            self._connect_loop()
+        finally:
+            self._connect_lock.release()
+
+    def _retry_wait(self, count):
+        """Back off before attempt count+1; returns early on abort/shutdown."""
+        delay = min(CONNECT_RETRY_BASE * 2 ** (count - 1), CONNECT_RETRY_MAX)
+        for _ in range(max(1, round(delay / 0.1))):
+            if self.is_shutdown or self._abort_open:
+                return
+            time.sleep(0.1)
+
+    def _connect_loop(self):
         if self.connection is None:
             if self.service.setting(bool, "mock", False) or self.force_mock:
                 self.connection = MockConnection(self.usb_log, device=self.service)
@@ -388,6 +445,8 @@ class GalvoController:
                 self.connection.recv = self.service.channel(f"{name}/recv")
             else:
                 self.connection = USBConnection(self.usb_log)
+        if hasattr(self.connection, "allow_reset"):
+            self.connection.allow_reset(1)
         self._is_opening = True
         self._abort_open = False
         count = 0
@@ -400,20 +459,21 @@ class GalvoController:
                     self.init_laser()
                 finally:
                     self._opening_thread = None
+                if not self.connection.is_open(self._machine_index):
+                    # A command after the serial number failed: send() turned
+                    # that into an error value and init_laser carried on. Count
+                    # it as a failed attempt so the backoff and limit apply.
+                    raise ConnectionError("Connection dropped during initialisation.")
             except (ConnectionError, ConnectionRefusedError) as e:
                 usbtrace.event("CTRL", f"connect attempt {count} failed: {e!r}")
                 if count == 0:
                     self.service("clone_init\n")
-                time.sleep(0.3)
                 count += 1
-                # self.usb_log(f"Error-Routine pass #{count}")
-                if self.is_shutdown or self._abort_open:
-                    self._is_opening = False
-                    self._abort_open = False
-                    return
                 if self.connection.is_open(self._machine_index):
                     self.connection.close(self._machine_index)
-                if count >= 10:
+                if not (self.is_shutdown or self._abort_open) and (
+                    count >= CONNECT_ATTEMPTS
+                ):
                     # We have failed too many times.
                     self._is_opening = False
                     self.set_disable_connect(True)
@@ -432,10 +492,46 @@ class GalvoController:
                     raise ConnectionRefusedError(
                         "Could not connect to the LMC controller."
                     )
-                time.sleep(0.3)
-                continue
+                self._retry_wait(count)
+                if self.is_shutdown or self._abort_open:
+                    self._is_opening = False
+                    self._abort_open = False
+                    return
         self._is_opening = False
         self._abort_open = False
+        self._was_connected = True
+
+    def _connection_lost(self, reason):
+        """
+        The board dropped off while in use (not an explicit disconnect, not a
+        failure during initialisation). Stop the trace, the running job and
+        everything queued: none of it may resume on a reconnected board.
+        Only flags and queue state change here; no USB traffic.
+        """
+        if not self._was_connected:
+            return
+        self._was_connected = False
+        self._abort_event.set()
+        usbtrace.event(
+            "CTRL", f"connection lost: {reason!r}; stopping jobs", stack=True
+        )
+        self.usb_log("Connection lost; stopped the trace and all jobs.")
+        service = self.service
+        job = getattr(service, "job", None)
+        if job is not None:
+            job.stop()
+        spooler = getattr(service, "spooler", None)
+        if spooler is not None:
+            spooler.clear_queue()
+        driver = getattr(service, "driver", None)
+        if driver is not None and hasattr(driver, "set_abort"):
+            driver.set_abort()
+        service.signal(
+            "warning",
+            "The USB connection to the laser was lost. The trace and all jobs "
+            "were stopped.",
+            "Connection lost",
+        )
 
     def send(self, data, read=True):
         ERR = (-1, -1, -1, -1)  # Error return value
@@ -447,23 +543,32 @@ class GalvoController:
             return ERR
         if not self.connection:
             return ERR
+        if len(data) == 0xC00 and self._program_lost():
+            # Reconnected inside this send: the list belongs to a program the
+            # new board never saw the start of.
+            return ERR
         with self._send_lock:
-            if read and hasattr(self.connection, "transact"):
-                try:
+            try:
+                if read and hasattr(self.connection, "transact"):
                     r = self.connection.transact(self._machine_index, data)
                     return struct.unpack("<4H", r)
-                except (ConnectionError, struct.error):
-                    return ERR
-            try:
                 self.connection.write(self._machine_index, data)
-            except ConnectionError:
-                return ERR
-            if read:
-                try:
+                if read:
                     r = self.connection.read(self._machine_index)
                     return struct.unpack("<4H", r)
-                except (ConnectionError, struct.error):
-                    return ERR
+            except struct.error:
+                return ERR
+            except ConnectionError as e:
+                if (
+                    self._opening_thread is None
+                    and not self.connected
+                    and getattr(self.connection, "backend_error_code", None)
+                    in DEVICE_GONE_ERRORS
+                ):
+                    # Unplugged or powered off. A timeout is not a lost
+                    # connection: the board is reset and reconnected at once.
+                    self._connection_lost(e)
+                return ERR
 
     def status(self):
         b0, b1, b2, b3 = self.get_version()
@@ -511,6 +616,9 @@ class GalvoController:
     def program_mode(self):
         if self.mode == DRIVER_STATE_PROGRAM:
             return
+        # Set by the first list packet of this program (see _list_end).
+        self._program_count = None
+        self.program_interrupted = False
         if self.mode == DRIVER_STATE_LIGHT:
             self.mode = DRIVER_STATE_PROGRAM
             self.light_off()
@@ -598,8 +706,12 @@ class GalvoController:
                 # Double-gated syntax, make sure there's still that list needing ending.
                 return
             self.wait_ready()
-            while self.paused:
+            while self.paused and not self._abort_event.is_set():
                 time.sleep(0.3)
+            if self._abort_event.is_set() or self._program_lost():
+                self._active_list = None
+                self._active_index = 0
+                return
             self.send(self._active_list, False)
             if self.mode != DRIVER_STATE_RAW:
                 self.set_end_of_list(0)
@@ -610,6 +722,34 @@ class GalvoController:
                 if self.mode != DRIVER_STATE_RAW:
                     self.execute_list()
                 self._list_executing = True
+
+    def _program_lost(self):
+        """
+        True when the board was re-initialised (reconnect, power cycle) after
+        this program started sending lists. The board has forgotten the start
+        of the program, so the rest of it must not be sent: it would burn a
+        partial job with default settings.
+        """
+        if self.mode != DRIVER_STATE_PROGRAM:
+            return False
+        if self._program_count is None:
+            self._program_count = self.connect_count
+            return False
+        if self._program_count == self.connect_count:
+            return False
+        if not self.program_interrupted:
+            self.program_interrupted = True
+            usbtrace.event("CTRL", "program interrupted by reconnect; rest dropped")
+            self.usb_log(
+                "Board was re-initialised during the job; rest of job dropped."
+            )
+            self.service.signal(
+                "warning",
+                "The laser was reconnected during the job. The rest of the job "
+                "was not sent. Check the workpiece.",
+                "Job interrupted",
+            )
+        return True
 
     def _list_new(self):
         with self._list_lock:
@@ -830,10 +970,49 @@ class GalvoController:
     def wait_ready(self):
         if self.mode == DRIVER_STATE_RAW:
             return
+        start = time.monotonic()
+        logged = False
         while not self.is_ready():
             time.sleep(0.01)
-            if self.is_shutdown:
+            if self.is_shutdown or self._abort_event.is_set():
                 return
+            if not logged and time.monotonic() - start > 3.0:
+                # Diagnostic only: a board that never gets ready leaves no
+                # USB error behind.
+                logged = True
+                usbtrace.event(
+                    "CTRL",
+                    f"wait_ready: not ready for 3 s, executing={self._list_executing} "
+                    f"packets={self._number_of_list_packets}",
+                    stack=True,
+                )
+
+    def _wait_ready_after_stop(self, timeout=None):
+        """Poll for READY after StopExecute; False if it does not come."""
+        if timeout is None:
+            timeout = ABORT_READY_TIMEOUT
+        deadline = time.monotonic() + timeout
+        while True:
+            if self.is_ready():
+                return True
+            if self.is_shutdown or time.monotonic() >= deadline:
+                return False
+            time.sleep(0.01)
+
+    def _forget_list_state(self):
+        """
+        The board was just reset: it holds no list and runs none. Drop the
+        host-side list bookkeeping that described the old board state, or the
+        next list is queued but never executed (ExecuteList is only sent when
+        no list is thought to be executing).
+        """
+        self._active_list = None
+        self._active_index = 0
+        self._list_executing = False
+        self._number_of_list_packets = 0
+        self.paused = False
+        self._abort_event.clear()
+        self.connect_count += 1
 
     def wait_idle(self):
         if self.mode == DRIVER_STATE_RAW:
@@ -847,16 +1026,43 @@ class GalvoController:
         usbtrace.event("CTRL", "abort", stack=True)
         if self.mode == DRIVER_STATE_RAW:
             return
+        # Release a thread blocked in wait_ready() (a trace waiting on a board
+        # that is not taking lists); its pending list is dropped.
+        self._abort_event.set()
+        if not self.connected:
+            # Nothing to stop on the board; a reconnect initialises it anyway.
+            # Sending here would start a reconnect from a stop request.
+            with self._list_lock:
+                self._active_list = None
+                self._active_index = 0
+                self._list_executing = False
+                self._number_of_list_packets = 0
+                self.paused = False
+                self.mode = DRIVER_STATE_RAPID
+            return
         self.stop_execute()
         self.paused = False
         self.set_fiber_mo(0)
         self.reset_list()
-        if dummy_packet:
-            self._list_new()
-            self.list_end_of_list()  # Ensure packet is sent on end.
-            self._list_end()
-            if not self._list_executing:
-                self.execute_list()
+        with self._list_lock:
+            self._active_list = None
+            self._active_index = 0
+            self._abort_event.clear()
+            if dummy_packet:
+                if self._wait_ready_after_stop():
+                    self._list_new()
+                    self.list_end_of_list()  # Ensure packet is sent on end.
+                    self._list_end()
+                    if not self._list_executing:
+                        self.execute_list()
+                else:
+                    # A list packet sent to a board that is not ready times
+                    # out, and the USB reset that follows can leave the board
+                    # answering status but refusing all data until it is
+                    # power cycled. StopExecute + ResetList already stopped it.
+                    usbtrace.event(
+                        "CTRL", "abort: board not ready, dummy list skipped"
+                    )
         self._list_executing = False
         self._number_of_list_packets = 0
         self.set_fiber_mo(0)
@@ -932,6 +1138,7 @@ class GalvoController:
 
         self.reset()
         self.usb_log("Reset")
+        self._forget_list_state()
         self.send_correction()
         self.enable_laser()
         self.usb_log("Laser Enabled")

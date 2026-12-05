@@ -8,6 +8,9 @@ from meerk40t.balormk.livelightjob import LiveLightJob
 
 
 class FakeConnection:
+    auto_connect_disabled = False
+    connect_count = 0
+
     def __init__(self):
         self.calls = []
         self.lock = threading.Lock()
@@ -77,6 +80,42 @@ class TestTraceHold(unittest.TestCase):
             with con.lock:
                 after = con.calls[n + 1 :]
             # trace restarted from scratch: abort (re-init) then tracing again
+            self.assertIn("abort", after)
+            self.assertIn("light", after[after.index("abort") :])
+        finally:
+            job.stopped = True
+            thread.join(1)
+
+    def test_idles_while_auto_connect_disabled_then_reinitialises(self):
+        con = FakeConnection()
+        con.auto_connect_disabled = True
+        job, thread = running_job(con)
+        try:
+            time.sleep(0.3)
+            with con.lock:
+                self.assertEqual(con.calls, [])  # no commands, no spinning
+            con.auto_connect_disabled = False
+            time.sleep(0.3)
+            with con.lock:
+                calls = list(con.calls)
+            self.assertEqual(calls[0], "abort")  # trace re-initialised
+            self.assertIn("light", calls)
+        finally:
+            job.stopped = True
+            thread.join(1)
+
+    def test_reconnect_restarts_trace(self):
+        con = FakeConnection()
+        job, thread = running_job(con)
+        try:
+            time.sleep(0.1)
+            with con.lock:
+                self.assertNotIn("abort", con.calls)  # no re-init without cause
+                n = len(con.calls)
+            con.connect_count += 1  # board re-initialised behind the trace
+            time.sleep(0.2)
+            with con.lock:
+                after = con.calls[n:]
             self.assertIn("abort", after)
             self.assertIn("light", after[after.index("abort") :])
         finally:

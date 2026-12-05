@@ -205,12 +205,26 @@ class LiveLightJob:
         if self.stopped or self._connection is None:
             return
         con = self._connection
+        self._connect_count = getattr(con, "connect_count", None)
         while not self.stopped:
             if self._hold_requested.is_set():
                 self._holding.set()
                 time.sleep(0.02)
                 continue
             self._holding.clear()
+            count = getattr(con, "connect_count", None)
+            if count != self._connect_count:
+                # The board was (re)initialised: whatever list state this trace
+                # set up is gone. Start the trace over.
+                self._connect_count = count
+                self.changed = True
+            if getattr(con, "auto_connect_disabled", False):
+                # The board is unreachable and every command fails at once;
+                # wait for an explicit connect instead of spinning, then
+                # re-initialise the trace.
+                self.changed = True
+                time.sleep(0.25)
+                continue
             if self.changed:
                 # print ("Something changed")
                 with self.redlight_lock:
@@ -341,12 +355,16 @@ class LiveLightJob:
         self.setup_listen(False)
         driver.service.signal_updates = self._signal_mode
         if self._connection is not None:
-            self._connection.abort()
+            con = self._connection
+            con.abort()
             if self.service.redlight_preferred:
-                self._connection.light_on()
+                con.light_on()
             else:
-                self._connection.light_off()
-            self._connection.write_port()
+                con.light_off()
+            if getattr(con, "connected", True):
+                # After a lost connection the port is written at the next
+                # init; writing now would start a reconnect from a stop.
+                con.write_port()
             self._connection = None
             self.service.signal("light_simulate", False)
 

@@ -27,7 +27,9 @@ class ScriptedDevice:
     address = 35
 
     def __init__(self, writes=(), reads=()):
-        self.writes = list(writes)  # None = accept, exception = raise
+        # None = accept, int = accept only that many bytes (a transfer that
+        # timed out partway: pyusb returns the count), exception = raise
+        self.writes = list(writes)
         self.reads = list(reads)  # bytes = reply, exception = raise
         self.written = []
         self.read_timeouts = []
@@ -35,6 +37,9 @@ class ScriptedDevice:
 
     def write(self, endpoint, data, timeout):
         outcome = self.writes.pop(0) if self.writes else None
+        if isinstance(outcome, int):
+            self.written.append(bytes(data[:outcome]))
+            return outcome
         if outcome is not None:
             raise outcome
         self.written.append(bytes(data))
@@ -117,11 +122,32 @@ class TestWrite(unittest.TestCase):
         self.assertEqual(dev.resets, 0)
         self.assertTrue(conn.is_open(0))
 
-    def test_list_write_timeout_is_not_resent(self):
-        dev = ScriptedDevice(writes=[timeout(), None])
+    def test_list_write_waits_while_board_is_busy(self):
+        # The board takes nothing for a while (its list buffer is full), then
+        # the whole packet: one copy, no reset.
+        dev = ScriptedDevice(writes=[timeout(), timeout(), None])
         conn = connection(dev)
-        with self.assertRaises(ConnectionError):
-            conn.write(0, LIST)
+        conn.write(0, LIST)
+        self.assertEqual(dev.written, [bytes(LIST)])
+        self.assertEqual(dev.resets, 0)
+        self.assertTrue(conn.is_open(0))
+
+    def test_partial_list_write_sends_the_rest(self):
+        # 2026-12-05: a list write timed out after part of the packet; it was
+        # treated as sent and the board then read the next commands as list
+        # data and hung until power-cycled.
+        dev = ScriptedDevice(writes=[1024, timeout(), 512, None])
+        conn = connection(dev)
+        conn.write(0, LIST)
+        self.assertEqual(b"".join(dev.written), bytes(LIST))
+        self.assertEqual(dev.resets, 0)
+
+    def test_list_write_stalled_too_long_fails(self):
+        dev = ScriptedDevice(writes=[timeout()] * 50)
+        conn = connection(dev)
+        with mock.patch.object(usb_connection, "LIST_STALL_TIMEOUT_MS", 0):
+            with self.assertRaises(ConnectionError):
+                conn.write(0, LIST)
         self.assertEqual(dev.written, [])
         self.assertEqual(dev.resets, 1)
         self.assertFalse(conn.is_open(0))

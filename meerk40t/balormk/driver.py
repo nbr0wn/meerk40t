@@ -840,6 +840,13 @@ class BalorDriver:
         self._aborting = True
 
     def _abort_mission(self):
+        if getattr(self.connection, "program_interrupted", False):
+            # The board was re-initialised mid-job (see controller
+            # _program_lost); stop instead of walking the rest of the job.
+            self.connection.abort()
+            self._aborting = False
+            self.service.laser_status = "idle"
+            return True
         if self._aborting:
             self.connection.abort()
             self._aborting = False

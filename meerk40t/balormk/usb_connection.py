@@ -21,7 +21,14 @@ READ_ENDPOINT = 0x88
 # Retry policy (see USBConnection.write / transact).
 RESENDS = 3  # extra sends of a 12-byte command whose write or reply timed out
 LATE_REPLY_TIMEOUT_MS = 500  # second wait for a reply before resending
-LIST_WRITE_TIMEOUT_MS = 1000  # 0xC00 list packets are never resent
+# A 0xC00 list packet is taken by the board only as fast as the running list
+# frees buffer space, which can take well over a second. A list write that
+# stops partway leaves the board waiting for the rest: it then parses the next
+# commands as list data and stops answering until power-cycled. So the rest
+# of a list packet is always sent; the write fails only when the board takes
+# nothing for LIST_STALL_TIMEOUT_MS.
+LIST_WRITE_TIMEOUT_MS = 1000  # one bulk-transfer attempt
+LIST_STALL_TIMEOUT_MS = 10000  # no progress at all for this long: give up
 
 # DEBUG CODE FOR POINTING TO CH341A chip.
 # USB_LOCK_VENDOR = 0x1A86  # Dev : (1a86) QinHeng Electronics
@@ -41,6 +48,16 @@ class USBConnection:
         self.interface = {}
         self.backend_error_code = None
         self.timeout = 100
+        # USB resets left before the next connect sequence (see allow_reset).
+        self.reset_budget = 1
+
+    def allow_reset(self, count=1):
+        """
+        Called at the start of each connect sequence: a failure may reset the
+        board at most `count` times until the next sequence. Repeated resets of
+        a board that is not answering only keep it from settling.
+        """
+        self.reset_budget = count
 
     def find_device(self, index=0):
         _ = self.channel._
@@ -270,10 +287,13 @@ class USBConnection:
             )
             return -1
 
-    def close(self, index=0):
-        """Closes device."""
+    def close(self, index=0, reset=False):
+        """
+        Closes device. With reset=True the board is also USB-reset, if the
+        reset budget allows it.
+        """
         _ = self.channel._
-        usbtrace.event("CLOSE", f"index={index}", stack=True)
+        usbtrace.event("CLOSE", f"index={index} reset={reset}", stack=True)
         device = self.devices.get(index)
         self.channel(_("Attempting disconnection from USB."))
         if device is not None:
@@ -282,8 +302,14 @@ class USBConnection:
                 if interface is not None:
                     self.disconnect_detach(device, interface)
                     self.unclaim_interface(device, interface)
+                if reset:
+                    if self.reset_budget > 0:
+                        self.reset_budget -= 1
+                        self.disconnect_reset(device)
+                    else:
+                        usbtrace.event("RESET_SKIPPED", "budget used")
+                # After the reset: device.reset() reopens the handle.
                 self.disconnect_dispose(device)
-                self.disconnect_reset(device)
                 self.channel(_("USB Disconnection Successful.\n"))
             except ConnectionError:
                 pass
@@ -305,23 +331,66 @@ class USBConnection:
         self.backend_error_code = getattr(reason, "backend_error_code", None)
         self.channel(str(reason))
         usbtrace.event("FAIL", f"index={index} {reason!r}")
-        self.close(index)
+        self.close(index, reset=True)
         raise ConnectionError(str(reason))
+
+    def _write_list(self, index, device, packet):
+        """
+        Send a whole list packet, continuing after partial transfers (pyusb
+        returns the partial count instead of raising when a timed-out transfer
+        moved some data) until every byte is taken.
+        """
+        data = bytes(packet)
+        sent = 0
+        t0 = time.perf_counter()
+        last_progress = t0
+        attempt = 0
+        while sent < len(data):
+            try:
+                n = device.write(
+                    endpoint=WRITE_ENDPOINT,
+                    data=data[sent:],
+                    timeout=LIST_WRITE_TIMEOUT_MS,
+                )
+            except usb.core.USBTimeoutError as e:
+                n = 0
+                stalled = (time.perf_counter() - last_progress) * 1000
+                usbtrace.error(
+                    "write", e, data[sent:], time.perf_counter() - t0, attempt
+                )
+                if stalled >= LIST_STALL_TIMEOUT_MS:
+                    self._fail(index, e)
+            except usb.core.USBError as e:
+                usbtrace.error(
+                    "write", e, data[sent:], time.perf_counter() - t0, attempt
+                )
+                self._fail(index, e)
+            attempt += 1
+            if n:
+                sent += n
+                last_progress = time.perf_counter()
+                if sent < len(data):
+                    usbtrace.event(
+                        "LIST_PARTIAL",
+                        f"{sent}/{len(data)} bytes after "
+                        f"{(last_progress - t0) * 1000:.0f} ms; sending the rest",
+                    )
+        usbtrace.transfer("W", data, time.perf_counter() - t0)
 
     def write(self, index=0, packet=None):
         """
         Write one packet. A 12-byte command that times out (not accepted by the
-        board) is resent as-is. A list packet is not resent: a timed-out bulk
-        transfer may have been partly accepted, and a resend would duplicate list
-        data. Any other error drops the device.
+        board) is resent as-is. A list packet is never resent from the start:
+        the unsent remainder is sent until the board has taken all of it (see
+        _write_list). Any other error drops the device.
         """
         packet_length = len(packet)
         assert packet_length == 0xC or packet_length == 0xC00
         device = self._device(index)
         if packet_length == 0xC00:
-            timeout, attempts = LIST_WRITE_TIMEOUT_MS, 1
-        else:
-            timeout, attempts = self.timeout, 1 + RESENDS
+            self._write_list(index, device, packet)
+            return
+        timeout, attempts = self.timeout, 1 + RESENDS
         last = None
         for attempt in range(attempts):
             t0 = time.perf_counter()

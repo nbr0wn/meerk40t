@@ -2,12 +2,14 @@ import os
 import re
 import struct
 import time
+from math import isinf
 
 from usb.core import NoBackendError
 
 from meerk40t.balormk.driver import BalorDriver
 from meerk40t.balormk.livelightjob import LiveLightJob
 from meerk40t.core.geomstr import Geomstr
+from meerk40t.core.node.node import Node
 from meerk40t.core.laserjob import LaserJob
 from meerk40t.kernel import CommandSyntaxError
 
@@ -156,7 +158,12 @@ def plugin(service, lifecycle):
         """
         bounds = service.elements.selected_area()
         if bounds is None:
-            channel(_("Nothing Selected"))
+            # Nothing selected: outline everything that would be burned.
+            bounds = Node.union_bounds(
+                list(service.elements.elems()), ignore_locked=False, ignore_hidden=True
+            )
+        if bounds is None or isinf(bounds[0]):
+            channel(_("Nothing to trace"))
             return
         xmin, ymin, xmax, ymax = bounds
         channel(_("Element bounds: {bounds}").format(bounds=str(bounds)))
@@ -177,6 +184,10 @@ def plugin(service, lifecycle):
         """
         if data is None:
             data = list(service.elements.elems(emphasized=True))
+            if not data:
+                # Nothing selected: hull of everything that would be burned.
+                data = list(service.elements.elems())
+        data = [e for e in data if not getattr(e, "hidden", False)]
         g = Geomstr()
         for e in data:
             if hasattr(e, "as_image"):

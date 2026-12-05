@@ -1,10 +1,12 @@
 """
 USB flight recorder for the galvo (LMC) connection.
 
-Enabled by setting MK_USB_TRACE to a file path. Every transfer is kept in an
-in-memory ring buffer; errors, opens, closes and resets are written to the file
-immediately (with the calling stack), and the ring buffer is dumped on the
-first error of each burst so the lead-up is preserved.
+MK_USB_TRACE=<path> enables it; MK_USB_TRACE=off disables it. When unset, the
+application turns it on at startup (set_default_path) with usbtrace.log next to
+the config file. Every transfer is kept in an in-memory ring buffer; errors,
+opens, closes and resets are written to the file immediately (with the calling
+stack), and the ring buffer is dumped on the first error of each burst so the
+lead-up is preserved.
 """
 
 import collections
@@ -13,13 +15,23 @@ import threading
 import time
 import traceback
 
-PATH = os.environ.get("MK_USB_TRACE")
+_ENV = os.environ.get("MK_USB_TRACE")
+_OFF = ("", "0", "off", "no", "false")
+PATH = None if _ENV is None or _ENV.strip().lower() in _OFF else _ENV
 RING_SIZE = int(os.environ.get("MK_USB_TRACE_RING", "4000"))
 
 _lock = threading.Lock()
 _ring = collections.deque(maxlen=RING_SIZE)
 _file = None
 _last_dump = 0.0
+MAX_BYTES = 5 * 1024 * 1024  # rotated to <path>.1 at open when larger
+
+
+def set_default_path(path):
+    """Enable tracing to path unless MK_USB_TRACE was given (path or off)."""
+    global PATH
+    if _ENV is None and PATH is None:
+        PATH = path
 
 
 def enabled():
@@ -29,6 +41,11 @@ def enabled():
 def _out():
     global _file
     if _file is None:
+        try:
+            if os.path.getsize(PATH) > MAX_BYTES:
+                os.replace(PATH, PATH + ".1")
+        except OSError:
+            pass
         _file = open(PATH, "a", buffering=1)
         _file.write(f"\n===== trace start pid={os.getpid()} {time.strftime('%F %T')}\n")
     return _file

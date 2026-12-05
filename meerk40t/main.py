@@ -233,6 +233,11 @@ def _exe(restarted, args):
         restarted=restarted,
     )
     kernel.args = args
+    from meerk40t.balormk import usbtrace
+
+    usbtrace.set_default_path(
+        os.path.join(os.path.dirname(str(kernel._config_file)), "usbtrace.log")
+    )
     kernel.add_plugin(internal_plugins)
     kernel.add_plugin(external_plugins)
     auto = hasattr(kernel.args, "auto") and kernel.args.auto
