@@ -30,7 +30,7 @@ from meerk40t.gui.icons import (
     icons8_opened_folder,
     icons8_up,
 )
-from meerk40t.gui.ribbon import RibbonBarPanel
+from meerk40t.gui.ribbon import RibbonBarPanel, refresh_dynamic_label
 from meerk40t.gui.wxutils import (
     StaticBoxSizer,
     TextCtrl,
@@ -732,7 +732,13 @@ class MKRibbonBarPanel(RibbonBarPanel):
 
     @signal_listener("pipe;usb_status")
     def on_connection_status(self, origin, *args):
-        # Status-coloured buttons (Connect) read the state when painted.
+        # Status-coloured buttons (Connect) read the state when painted; a
+        # status label (Connected / Disconnected) is applied here.
+        for page in self.pages:
+            for panel in page.panels:
+                for button in panel.buttons:
+                    if refresh_dynamic_label(button):
+                        button.invalidate_drawing_cache()
         self.redrawn()
 
     @signal_listener("icons")

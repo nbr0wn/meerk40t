@@ -51,6 +51,12 @@ def plugin(service, lifecycle):
             "disconnected": wx.Colour(0xFF, 0x50, 0x50),
         }
 
+        connect_labels = {
+            "connected": _("Connected"),
+            "connecting": _("Connecting"),
+            "disconnected": _("Disconnected"),
+        }
+
         def toggle_connection(event=None):
             """Same as the Controller window's connection button."""
             controller = service.driver.connection
@@ -68,7 +74,7 @@ def plugin(service, lifecycle):
         service.register(
             "button/control/Controller",
             {
-                "label": _("Connect"),
+                "label": _("Disconnected"),
                 "icon": icons8_connected,
                 "tip": _(
                     "Connect to or disconnect from the laser. Green: connected, "
@@ -79,6 +85,8 @@ def plugin(service, lifecycle):
                 "action": toggle_connection,
                 "action_right": lambda e: service("window toggle Controller\n"),
                 "background": lambda: connect_colours[connection_state()],
+                "dynamic_label": lambda: connect_labels[connection_state()],
+                "label_variants": list(connect_labels.values()),
             },
         )
         kernel = service.kernel

@@ -76,6 +76,38 @@ def button_background(button):
     return wx.Colour(colour)
 
 
+def button_labels(button):
+    """
+    Every label the button can show: the current one plus the description's
+    "label_variants" (for a label that changes with state). Text size and the
+    label reserve are computed over all of them so they stay fixed.
+    """
+    labels = [button.label]
+    desc = button.button_dict or {}
+    for variant in desc.get("label_variants", ()):
+        if variant and variant not in labels:
+            labels.append(variant)
+    return labels
+
+
+def refresh_dynamic_label(button):
+    """
+    Optional status label of a button: the description's "dynamic_label"
+    entry, a callable returning the text. Applies it; True if it changed.
+    """
+    getter = button.button_dict.get("dynamic_label") if button.button_dict else None
+    if getter is None:
+        return False
+    try:
+        label = getter()
+    except (AttributeError, TypeError, RuntimeError):
+        return False
+    if not label or label == button.label:
+        return False
+    button.label = label
+    return True
+
+
 def _colour_key(colour):
     return None if colour is None else colour.GetRGB()
 
@@ -1827,64 +1859,62 @@ class Art:
                 ptsize = self.label_font_ceiling(w)
                 y += bitmap_height
 
-                text_edge = self.bitmap_text_buffer
                 if button.label and self.show_labels:
-                    label_text = button.label.split(" ")
-                    # Pre-calculate font and test for efficiency
+                    # A button whose label changes with state (Connect:
+                    # Connected / Disconnected) is sized for all of them, so
+                    # the page's text size does not jump with the state.
+                    labels = button_labels(button)
+                    fitted = []
+                    for label in labels:
+                        size = self._fit_label_size(dc, label, w, y, y1, ptsize)
+                        if size is None:
+                            self.all_labels_fit = False
+                            break
+                        fitted.append(size)
+                    else:
+                        size = min(fitted)
+                        self.font_sizes[size] = self.font_sizes.get(size, 0) + 1
+
+    def _fit_label_size(self, dc, label, w, y, y1, ptsize):
+        """
+        Largest font size from ptsize down (2 pt steps, >= 6) at which the label,
+        word-wrapped to width w, fits between y and y1; None if none does.
+        """
+        label_text = label.split(" ")
+        text_edge = self.bitmap_text_buffer
+        while ptsize >= 6:
+            font = self.get_cached_font(ptsize)
+            dc.SetFont(font)
+            wouldfit = True
+            test_y = y + text_edge
+            i = 0
+            while i < len(label_text):
+                # Single words always get a line; join following words while
+                # the line stays narrower than the button.
+                word = label_text[i]
+                while i < len(label_text) - 1:
+                    test = word + " " + label_text[i + 1]
+                    tw, th = self.get_cached_text_extent(dc, test, ptsize)
+                    if tw >= w:
+                        break
+                    word = test
+                    i += 1
+                text_width, text_height = self.get_cached_text_extent(
+                    dc, word, ptsize
+                )
+                if text_width > w:
                     wouldfit = False
-                    while not wouldfit:
-                        # Use cached font instead of creating new one each time
-                        font = self.get_cached_font(ptsize)
-                        dc.SetFont(font)
-                        wouldfit = True
-                        test_y = y + text_edge
-                        i = 0
-                        while i < len(label_text):
-                            # We know by definition that all single words
-                            # are okay for drawing, now we check whether
-                            # we can draw multiple in one line
-                            word = label_text[i]
-                            cont = True
-                            while cont:
-                                cont = False
-                                if i < len(label_text) - 1:
-                                    nextword = label_text[i + 1]
-                                    test = word + " " + nextword
-                                    # Use cached text extent
-                                    tw, th = self.get_cached_text_extent(
-                                        dc, test, ptsize
-                                    )
-                                    if tw < w:
-                                        word = test
-                                        i += 1
-                                        cont = True
-
-                            text_width, text_height = self.get_cached_text_extent(
-                                dc, word, ptsize
-                            )
-                            if text_width > w:
-                                wouldfit = False
-                                break
-                            test_y += text_height
-                            if test_y > y1:
-                                wouldfit = False
-                                text_edge = 0
-                                break
-                            i += 1
-
-                        if wouldfit:
-                            # Let's see how much we have...
-                            if ptsize in self.font_sizes:
-                                self.font_sizes[ptsize] += 1
-                            else:
-                                self.font_sizes[ptsize] = 1
-                            break
-
-                        ptsize -= 2
-                        if ptsize < 6:  # too small
-                            break
-                    if not wouldfit:
-                        self.all_labels_fit = False
+                    break
+                test_y += text_height
+                if test_y > y1:
+                    wouldfit = False
+                    text_edge = 0
+                    break
+                i += 1
+            if wouldfit:
+                return ptsize
+            ptsize -= 2
+        return None
 
     def _paint_tab(self, dc: wx.DC, page: RibbonPage):
         """
@@ -2967,10 +2997,11 @@ class Art:
                     continue
                 x, y, x1, y1 = button.position
                 w = int(round(x1 - x))
-                labels.append((button.label, w))
-                fit = self._label_width_fit(dc, button.label, w)
-                if fit:
-                    uniform = fit if uniform is None else min(uniform, fit)
+                for label in button_labels(button):
+                    labels.append((label, w))
+                    fit = self._label_width_fit(dc, label, w)
+                    if fit:
+                        uniform = fit if uniform is None else min(uniform, fit)
         if uniform is None:
             return 0
         reserve = 0
